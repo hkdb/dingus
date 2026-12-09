@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """
 dingus: a small DBus listener that plays custom sounds when
-notifications fire, matched by the originating application name.
+notifications fire, matched by the originating application name and,
+optionally, by regex rules on the notification title/body (e.g. per-channel
+sounds for Slack).
 
 Run directly: python3 dingus.py
 Config:       ~/.config/dingus/config.toml (auto-created on first run)
@@ -12,8 +14,10 @@ On Debian/Ubuntu:  sudo apt install python3-dbus python3-gi gir1.2-ayatanaappind
 On Fedora:         sudo dnf install python3-dbus python3-gobject libayatana-appindicator-gtk3 pipewire
 On Arch:           sudo pacman -S python-dbus python-gobject libayatana-appindicator pipewire
 """
+import functools
 import logging
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -97,6 +101,22 @@ respect_dnd = true
 # "notify-send"  = { sound = "/usr/share/sounds/freedesktop/stereo/message.oga" }
 # "Thunderbird"  = { mute = true }
 
+# Per-notification rules: match the notification's title (summary) and/or body
+# with a regex (case-insensitive, re.search). First matching rule wins and is
+# checked before categories. A rule needs `sound` or `mute = true`.
+# Slack puts the channel / sender in the title, e.g. "#alerts" or "New message from Bob".
+# [apps."Slack"]
+# sound = "~/sounds/slack.oga"
+# [[apps."Slack".rules]]
+# title = "#alerts"
+# sound = "~/sounds/alert.oga"
+# [[apps."Slack".rules]]
+# title = "#random"
+# mute = true
+# [[apps."Slack".rules]]
+# body = "@here|@channel"
+# sound = "~/sounds/urgent.oga"
+
 # Equivalent expanded form for many categories:
 # [apps."Evolution"]
 # sound = "~/sounds/evolution.oga"
@@ -125,6 +145,44 @@ def ensure_config() -> dict:
         log.info("Created sample config at %s — edit it to add mappings.", CONFIG_PATH)
     with CONFIG_PATH.open("rb") as f:
         return tomllib.load(f)
+
+
+@functools.lru_cache(maxsize=256)
+def _compile(pattern: str):
+    try:
+        return re.compile(pattern, re.IGNORECASE)
+    except re.error as exc:
+        log.warning("Invalid regex %r in config: %s", pattern, exc)
+        return None
+
+
+def match_rule(entry: dict, summary: str, body: str, category: str):
+    """Return the first rule in entry['rules'] matching this notification, or None.
+
+    A rule may set any of `title`/`summary`, `body`, `category` (regexes; all given
+    must match) plus `sound` or `mute`.
+    """
+    for rule in entry.get("rules") or []:
+        if not isinstance(rule, dict):
+            continue
+        checks = (
+            (rule.get("title") or rule.get("summary"), summary),
+            (rule.get("body"), body),
+            (rule.get("category"), category),
+        )
+        if not any(p for p, _ in checks):
+            continue  # a rule with no conditions would match everything; ignore it
+        ok = True
+        for pattern, text in checks:
+            if not pattern:
+                continue
+            rx = _compile(str(pattern))
+            if rx is None or not rx.search(text or ""):
+                ok = False
+                break
+        if ok:
+            return rule
+    return None
 
 
 def is_dnd_active() -> bool:
@@ -185,7 +243,7 @@ class NotificationRouter:
             log.warning("Invalid rate_limit_ms in config; defaulting to 1000")
         log.info("Config reloaded. Mapped apps: %s", list(self.apps.keys()) or "(none)")
 
-    def handle(self, app_name: str, summary: str = "", category: str = "") -> None:
+    def handle(self, app_name: str, summary: str = "", category: str = "", body: str = "") -> None:
         if not app_name:
             return
 
@@ -208,6 +266,13 @@ class NotificationRouter:
 
         sound_path = ""
         if entry is not None:
+            rule = match_rule(entry, summary, body, category)
+            if rule is not None:
+                if rule.get("mute"):
+                    log.debug("Rule muted %r (%s)", app_name, summary[:60])
+                    return
+                sound_path = rule.get("sound", "") or ""
+        if entry is not None and not sound_path:
             if category:
                 cats = entry.get("categories") or {}
                 sound_path = cats.get(category, "")
@@ -337,27 +402,32 @@ def make_message_handler(router: NotificationRouter):
                 # Notify(app_name, replaces_id, app_icon, summary, body, actions, hints, timeout)
                 app_name = str(args[0]) if len(args) > 0 else ""
                 summary = str(args[3]) if len(args) > 3 else ""
+                body = str(args[4]) if len(args) > 4 else ""
                 category = ""
                 if len(args) > 6 and hasattr(args[6], "get"):
                     cat = args[6].get("category")
                     if cat is not None:
                         category = str(cat)
-                router.handle(app_name, summary, category)
+                router.handle(app_name, summary, category, body)
 
             elif iface == "org.gtk.Notifications" and member == "AddNotification":
                 args = message.get_args_list(byte_arrays=True)
                 # AddNotification(application_id, notification_id, notification_dict)
                 app_name = str(args[0]) if len(args) > 0 else ""
                 summary = ""
+                body = ""
                 category = ""
                 if len(args) > 2 and hasattr(args[2], "get"):
                     title = args[2].get("title")
                     if title is not None:
                         summary = str(title)
+                    b = args[2].get("body")
+                    if b is not None:
+                        body = str(b)
                     cat = args[2].get("category")
                     if cat is not None:
                         category = str(cat)
-                router.handle(app_name, summary, category)
+                router.handle(app_name, summary, category, body)
         except Exception as exc:
             log.exception("Error handling message: %s", exc)
 

@@ -4,7 +4,7 @@
 
 # 👻 dingus
 
-Per-app notification sounds for Linux.
+Per-app notification sounds for Linux, with optional regex rules on the notification title/body (per-channel sounds for Slack and similar).
 
 ## 📝 Summary
 
@@ -121,7 +121,30 @@ sound = "~/sounds/evolution.oga"
 "im.received"   = "~/sounds/ding.oga"
 ```
 
-**Resolution order**: app + category → app sound → `default_sound`.
+### Per-notification rules (e.g. per-channel Slack sounds)
+
+Match on the notification's title (`summary`) and/or `body` with a regex (case-insensitive, `re.search`). Slack puts the channel or sender in the title, so this gives you per-channel sounds:
+
+```toml
+[apps."Slack"]
+sound = "~/sounds/slack.oga"          # fallback for any other Slack notification
+
+[[apps."Slack".rules]]
+title = "#alerts"
+sound = "~/sounds/alert.oga"
+
+[[apps."Slack".rules]]
+title = "#random"
+mute = true
+
+[[apps."Slack".rules]]
+body = "@here|@channel"
+sound = "~/sounds/urgent.oga"
+```
+
+A rule can use `title` (alias `summary`), `body`, and `category`; every field given must match. Use `sound` or `mute = true`. The first matching rule wins. A rule with no conditions is ignored. To see what a notification's title and body look like, run dingus from a terminal and watch the log.
+
+**Resolution order**: first matching rule → app + category → app sound → `default_sound`.
 
 
 ## ⭐ Useful?
